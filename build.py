@@ -7,6 +7,9 @@ import shutil
 import argparse
 import tempfile
 import subprocess
+import errno
+import fcntl
+import time
 
 import yaml
 
@@ -107,6 +110,18 @@ CACHE_SETTINGS = {
     # pacman: keeps all downloads by default (CleanMethod only governs manual
     #   `pacman -Sc`), so there is nothing to disable here.
     'arch-linux': ('/var/cache/pacman/pkg', ''),
+    # xbps: keeps all downloads by default (xbps.conf: cachedir=var/cache/xbps,
+    #   relative to rootdir /), so there is nothing to disable here. Note that
+    #   xbps-src installs its build dependencies through a separate cache
+    #   (hostdir/repocache-<arch>); void.sh points that at the mounted cache
+    #   too (xbps-src -H) so those downloads survive as well.
+    'void': ('/var/cache/xbps', ''),
+    # apk-tools 3: caches repository indexes by default but deletes the
+    #   downloaded package files after installing ("Package cache is not
+    #   enabled."); symlinking /etc/apk/cache to /var/cache/apk turns that
+    #   directory into the package cache, so the mounted cache survives.
+    'alpine': ('/var/cache/apk',
+        'ln -sfn /var/cache/apk /etc/apk/cache'),
 }
 
 # Default package file glob per distribution family.
@@ -115,12 +130,32 @@ PACKAGE_GLOBS = {
     'fedora': '*.rpm',
     'opensuse': '*.rpm',
     'arch-linux': '*.pkg.tar.zst',
+    'void': '*.xbps',
+    'alpine': '*.apk',
 }
 
 def image_cache_subdir(image):
     # Use the image's name:tag (part after the last "/") as cache subdir name,
     # so every distinct image gets its own cache directory.
     return image.rsplit('/', 1)[-1]
+
+def acquire_lock(image):
+    # Non-blocking flock on <cache-dir>/locks/<image-cache-subdir>: returns
+    # the open file descriptor, or None when another build already holds the
+    # lock. Advisory locks are released by closing the fd (or on process
+    # exit), so they never go stale. Locking only happens when --cache-dir
+    # is given.
+    name = image_cache_subdir(image)
+    path = os.path.join(OPTS.cache_dir, 'locks', name)
+    fd = os.open(path, os.O_CREAT | os.O_RDWR, 0o644)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError as e:
+        os.close(fd)
+        if e.errno != errno.EWOULDBLOCK:
+            raise
+        return None
+    return fd
 
 class PodMan:
     def __init__(self, root, run_root, name, image, cache_mount=None):
@@ -291,6 +326,7 @@ for entry in CONFIG['builds']:
 
 if OPTS.cache_dir is not None:
     os.makedirs(OPTS.cache_dir, exist_ok=True)
+    os.makedirs(os.path.join(OPTS.cache_dir, 'locks'), exist_ok=True)
     for build in builds:
         os.makedirs(build.host_cache, exist_ok=True)
 
@@ -299,15 +335,43 @@ selected_builds = builds
 if OPTS.os:
     selected_builds = filter(lambda rule: rule.os in OPTS.os, selected_builds)
 
-for build in selected_builds:
-    print('Building %s for %s ...' % (build.project, build.os))
-    if OPTS.dry:
-        continue
-
-    try:
-        build.build()
-    except Exception as e:
-        if OPTS.ignore_errors:
+# Bookkeeping of what still needs to be built: a build whose image lock is
+# held by a parallel build is skipped for now and stays pending; once built
+# (successfully or with errors) it leaves the pending set.
+# The loop repeats until nothing is pending anymore, so every build is
+# packaged in the end -- nothing is dropped, nothing hangs forever.
+pending = list(selected_builds)
+while pending:
+    progressed = False
+    still_pending = []
+    for build in pending:
+        print('Building %s for %s ...' % (build.project, build.os))
+        if OPTS.dry:
             continue
-        else:
-            raise e
+
+        lock_fd = None
+        if OPTS.cache_dir is not None:
+            lock_fd = acquire_lock(build.image)
+            if lock_fd is None:
+                print('Skipping %s for %s: image %s is locked by another build'
+                      % (build.project, build.os, build.image))
+                still_pending.append(build)
+                continue
+
+        try:
+            build.build()
+        except Exception as e:
+            if OPTS.ignore_errors:
+                continue
+            else:
+                raise e
+        finally:
+            if lock_fd is not None:
+                os.close(lock_fd)
+        progressed = True
+
+    pending = still_pending
+    if pending and not progressed:
+        # Everything still pending is locked by a parallel build: wait a
+        # moment before the next round instead of spinning.
+        time.sleep(1)
